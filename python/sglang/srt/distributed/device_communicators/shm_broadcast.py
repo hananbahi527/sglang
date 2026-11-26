@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from unittest.mock import patch
 
 import torch
@@ -28,6 +28,35 @@ SGLANG_RINGBUFFER_WARNING_INTERVAL = int(
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _get_network_namespace_id() -> Optional[Tuple[int, int]]:
+    """Return this process's network namespace identity, or None if unknown."""
+    try:
+        namespace_stat = os.stat("/proc/self/ns/net")
+    except OSError:
+        return None
+    return namespace_stat.st_dev, namespace_stat.st_ino
+
+
+def _get_local_reader_ranks(
+    shared_memory_status: List[bool],
+    network_namespace_ids: List[Optional[Tuple[int, int]]],
+    writer_rank: int,
+) -> List[int]:
+    """Select readers that can use both shared memory and loopback sockets."""
+    writer_namespace = network_namespace_ids[writer_rank]
+    if writer_namespace is None:
+        return []
+    return [
+        rank
+        for rank, (has_shared_memory, namespace_id) in enumerate(
+            zip(shared_memory_status, network_namespace_ids)
+        )
+        if rank != writer_rank
+        and has_shared_memory
+        and namespace_id == writer_namespace
+    ]
 
 
 class ShmRingBuffer:
@@ -496,10 +525,14 @@ class MessageQueue:
         from sglang.srt.distributed.parallel_state import in_the_same_node_as
 
         status = in_the_same_node_as(pg, source_rank=writer_rank)
-        same_node_ranks = [i for i, s in enumerate(status) if s]
+        network_namespace_id = _get_network_namespace_id()
+        network_namespace_ids = [None] * group_world_size
+        dist.all_gather_object(network_namespace_ids, network_namespace_id, group=pg)
+        local_reader_ranks = _get_local_reader_ranks(
+            status, network_namespace_ids, writer_rank
+        )
         n_reader = group_world_size - 1
-        n_local_reader = len(same_node_ranks) - 1
-        local_reader_ranks = [i for i in same_node_ranks if i != writer_rank]
+        n_local_reader = len(local_reader_ranks)
         buffer_io: MessageQueue
         if group_rank == writer_rank:
             buffer_io = MessageQueue(
